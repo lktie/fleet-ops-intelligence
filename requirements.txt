@@ -1,0 +1,6 @@
+# Fleet Ops Intelligence Agent — dependencies
+# Install: pip install -r requirements.txt
+
+anthropic>=0.109.0   # Claude API SDK
+pandas>=2.0.0        # Signal processing and anomaly detection
+streamlit>=1.35.0    # Dashboard UI
