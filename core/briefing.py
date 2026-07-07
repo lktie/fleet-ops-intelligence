@@ -21,11 +21,15 @@ The prompt is engineered for an operations supervisor audience:
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
 from core.detector import DetectionReport, FaultEvent
+
+
+class BriefingError(RuntimeError):
+    """Raised when a live briefing cannot be generated (API/auth/network)."""
 
 
 # ── Output dataclass ──────────────────────────────────────────────────────────
@@ -124,31 +128,111 @@ Rules for your briefing:
 
 
 # ── Demo briefing ─────────────────────────────────────────────────────────────
+# Generated from the actual DetectionReport (not hardcoded) so demo mode can
+# never contradict the fault cards rendered beside it. Plain-English templates
+# per fault type, filled with the detected buses, times, and durations.
 
-_DEMO_BRIEFING = """SHIFT SUMMARY
-Today's shift had one major network outage affecting most of the fleet, plus three individual bus issues and one ticketing system fault requiring follow-up.
+_DEMO_TITLES = {
+    "FLEET_WIDE_OUTAGE":    "Network Provider Outage — {n} Buses Affected",
+    "BUS_SPECIFIC_NETWORK": "Bus {bus} — Lost Connection",
+    "GPS_ANTENNA_FAULT":    "Bus {bus} — GPS Not Working",
+    "INTERMITTENT":         "Bus {bus} — Unstable Connection",
+    "APP_CRASH":            "Bus {bus} — Ticketing App Stopped",
+}
 
-IMMEDIATE ACTIONS REQUIRED
+_DEMO_BODIES = {
+    "FLEET_WIDE_OUTAGE": (
+        "A widespread internet outage hit {n} buses simultaneously at {start}, "
+        "lasting approximately {dur} minutes. Affected buses lost GPS tracking and "
+        "were unable to process tickets during this window.{restored} "
+        "Action needed: Contact the network provider to request an incident report "
+        "and confirm no further risk today. Flag all transactions from affected "
+        "buses between {start} and {end} for reconciliation review — some fares "
+        "may not have been recorded."
+    ),
+    "BUS_SPECIFIC_NETWORK": (
+        "Bus {bus} lost both its internet connection and GPS tracking from {start} "
+        "to {end} ({dur} minutes). No other buses were affected in this window, "
+        "which points to a hardware or SIM card fault on this bus rather than a "
+        "general network issue. Action: Arrange for {bus} to return to the workshop "
+        "once its duty is complete for a SIM card and onboard router inspection."
+    ),
+    "GPS_ANTENNA_FAULT": (
+        "Bus {bus} stayed connected and processed tickets normally, but its GPS "
+        "stopped sending location data from {start} to {end} ({dur} minutes). The "
+        "bus was running blind — operations had no visibility of its position. "
+        "Transactions were unaffected. Action: Schedule a GPS hardware inspection "
+        "at the next available workshop slot and monitor the route manually today."
+    ),
+    "INTERMITTENT": (
+        "Bus {bus} repeatedly dropped and reconnected to the network between "
+        "{start} and {end}, accumulating {dur} minutes of total downtime. This "
+        "pattern suggests a weak SIM signal or deteriorating onboard hardware. "
+        "Action: Flag {bus} for SIM card and antenna inspection before end of week."
+    ),
+    "APP_CRASH": (
+        "Bus {bus}'s internet and GPS were working fine, but the ticketing app "
+        "stopped accepting payments from {start} to {end} ({dur} minutes). "
+        "Passengers during this window may have travelled without payment being "
+        "recorded. Action: Restart the ticketing terminal on {bus}, review its "
+        "passenger logs for the affected window, and investigate app crash logs."
+    ),
+}
 
-Network Provider Outage — 39 Buses Affected (08:00–09:30)
-A widespread internet outage hit 39 buses simultaneously at 08:00, lasting approximately 90 minutes. All affected buses lost GPS tracking and were unable to process tickets during this window. Service was restored by 09:30. Action needed: Contact the network provider to request an incident report and confirm no further risk today. Flag all transactions from affected buses between 08:00 and 09:30 for reconciliation review — some fares may not have been recorded. If this recurs, activate the personal hotspot protocol for buses that have not yet dispatched.
 
-FOLLOW-UP REQUIRED
+def _demo_fault_paragraph(fault: FaultEvent) -> str:
+    start = fault.started_at.strftime("%H:%M")
+    end   = fault.ended_at.strftime("%H:%M") if fault.ended_at else "end of shift"
+    dur   = fault.duration_min if fault.duration_min is not None else "unknown"
+    n     = len(fault.buses)
+    bus   = fault.buses[0] if n == 1 else ", ".join(fault.buses[:5])
+    restored = (
+        f" Service was restored by {end}." if fault.ended_at else " The outage is ongoing."
+    )
 
-Bus B003 — Lost Connection Since 06:30 (420 minutes)
-Bus B003 has been offline since 06:30 and has not recovered. It lost both internet and GPS tracking, suggesting a hardware or SIM card fault rather than a general network issue. Action: Arrange for B003 to return to the workshop once its duty is complete. Engineering to inspect the SIM card and onboard router.
+    title = _DEMO_TITLES.get(fault.fault_type, fault.fault_type).format(n=n, bus=bus)
+    body  = _DEMO_BODIES.get(fault.fault_type, fault.description).format(
+        n=n, bus=bus, start=start, end=end, dur=dur, restored=restored
+    )
+    return f"{title} ({start}–{end})\n{body}"
 
-Bus B047 — GPS Not Working (07:00–12:00)
-Bus B047 was connected and processing tickets normally, but its GPS stopped sending location data for 5 hours. The bus was running blind — operations had no visibility of its position. Transactions were unaffected. Action: Schedule GPS hardware inspection at the next available workshop slot. Monitor B047's route manually today.
 
-Bus B027 — Unstable Connection (Multiple Drops)
-Bus B027 dropped and reconnected to the network 5 times between 06:50 and 11:08, accumulating over an hour of total downtime. This pattern suggests a weak SIM signal or deteriorating hardware. Action: Flag B027 for SIM card and antenna inspection before end of week.
+def _build_demo_briefing(report: DetectionReport) -> str:
+    """Deterministic, zero-cost briefing assembled from the detection report."""
+    critical = [f for f in report.faults if f.severity == "critical"]
+    warnings = [f for f in report.faults if f.severity == "warning"]
 
-Bus B049 — Ticketing App Stopped (09:00–10:00)
-Bus B049's internet and GPS were working fine, but the ticketing app stopped accepting payments for one hour from 09:00. Passengers during this window may have travelled without payment being recorded. Action: Review B049's passenger logs for the 09:00–10:00 window. Investigate app crash logs. Ensure drivers know to report app failures immediately via the standard channel.
+    if not report.faults:
+        summary = f"All {report.fleet_size} buses completed the shift with no issues detected."
+    else:
+        parts = []
+        if critical:
+            parts.append(f"{len(critical)} major incident{'s' if len(critical) > 1 else ''}")
+        if warnings:
+            parts.append(f"{len(warnings)} bus-level issue{'s' if len(warnings) > 1 else ''} requiring follow-up")
+        summary = f"Today's shift had {' and '.join(parts)}."
 
-BUSES OPERATING NORMALLY
-7 buses completed the shift with no issues: B001, B002, B004, B005, B046, B048, B050."""
+    sections = ["SHIFT SUMMARY", summary, "", "IMMEDIATE ACTIONS REQUIRED"]
+    if critical:
+        for fault in critical:
+            sections += ["", _demo_fault_paragraph(fault)]
+    else:
+        sections.append("None — no critical faults this shift.")
+
+    sections += ["", "FOLLOW-UP REQUIRED"]
+    if warnings:
+        for fault in warnings:
+            sections += ["", _demo_fault_paragraph(fault)]
+    else:
+        sections.append("None — no faults requiring follow-up.")
+
+    healthy_ids = ", ".join(report.healthy_buses)
+    sections += [
+        "",
+        "BUSES OPERATING NORMALLY",
+        f"{len(report.healthy_buses)} buses completed the shift with no issues: {healthy_ids}.",
+    ]
+    return "\n".join(sections)
 
 
 # ── Live API call ─────────────────────────────────────────────────────────────
@@ -158,15 +242,40 @@ def _call_claude(prompt: str, api_key: str) -> str:
     import anthropic
 
     client = anthropic.Anthropic(api_key=api_key)
-    message = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=1000,
-        system=_SYSTEM_PROMPT,
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
-    )
-    return message.content[0].text
+    try:
+        message = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=1000,
+            system=_SYSTEM_PROMPT,
+            messages=[
+                {"role": "user", "content": prompt}
+            ],
+        )
+    except anthropic.AuthenticationError as e:
+        raise BriefingError(
+            "The Claude API rejected the API key. Check ANTHROPIC_API_KEY, "
+            "or switch back to demo mode."
+        ) from e
+    except anthropic.RateLimitError as e:
+        raise BriefingError(
+            "Claude API rate limit reached. Wait a moment and try again, "
+            "or use demo mode."
+        ) from e
+    except anthropic.APIConnectionError as e:
+        raise BriefingError(
+            "Could not reach the Claude API — check your network connection, "
+            "or use demo mode."
+        ) from e
+    except anthropic.APIStatusError as e:
+        raise BriefingError(
+            f"Claude API returned an error (HTTP {e.status_code}). "
+            "Try again shortly, or use demo mode."
+        ) from e
+
+    text = "".join(block.text for block in message.content if block.type == "text")
+    if not text.strip():
+        raise BriefingError("Claude returned an empty briefing. Try again, or use demo mode.")
+    return text
 
 
 # ── Fault block builder (for UI rendering) ────────────────────────────────────
@@ -239,7 +348,7 @@ def generate_briefing(
     prompt = _build_prompt(report)
 
     if demo_mode:
-        briefing_text = _DEMO_BRIEFING
+        briefing_text = _build_demo_briefing(report)
         mode = "demo"
     else:
         if not api_key:

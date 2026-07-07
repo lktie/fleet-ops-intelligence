@@ -4,3 +4,6 @@
 anthropic>=0.109.0   # Claude API SDK
 pandas>=2.0.0        # Signal processing and anomaly detection
 streamlit>=1.35.0    # Dashboard UI
+plotly>=5.20.0       # Signal timeline chart
+pydeck>=0.9.0        # Fleet map (bundled with Streamlit, pinned for clarity)
+pytest>=8.0.0        # Test suite: pytest tests/ -q

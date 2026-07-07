@@ -72,6 +72,12 @@ class DetectionReport:
     fleet_size:     int
     healthy_buses:  list[str]
     faults:         list[FaultEvent]
+    # bus_id -> {"gps"|"mq"|"tx": [(gap_start, gap_end), ...]} — only buses with gaps
+    signal_windows: dict[str, dict[str, list[tuple[datetime, datetime]]]] = field(default_factory=dict)
+    # bus_id -> {"lat": float, "lon": float, "seen_at": datetime} — last GPS fix
+    last_positions: dict[str, dict] = field(default_factory=dict)
+    # bus_id -> "critical" | "warning" | "healthy"
+    bus_severity:   dict[str, str] = field(default_factory=dict)
 
     @property
     def has_faults(self) -> bool:
@@ -617,12 +623,48 @@ class FleetDetector:
 
         healthy = sorted(set(self._bus_ids) - claimed)
 
+        # Per-bus gap windows for the dashboard timeline
+        signal_windows = {
+            bus_id: {
+                "gps": sig.gps_gap_windows,
+                "mq":  sig.mq_down_windows,
+                "tx":  sig.tx_gap_windows,
+            }
+            for bus_id, sig in signals.items()
+            if sig.gps_gap_windows or sig.mq_down_windows or sig.tx_gap_windows
+        }
+
+        # Worst severity per bus (critical > warning > healthy) for the fleet map
+        bus_severity = {bus_id: "healthy" for bus_id in self._bus_ids}
+        for fault in faults:
+            for bus_id in fault.buses:
+                if fault.severity == "critical":
+                    bus_severity[bus_id] = "critical"
+                elif bus_severity[bus_id] == "healthy":
+                    bus_severity[bus_id] = fault.severity
+
+        # Last known GPS fix per bus for the fleet map
+        last_positions: dict[str, dict] = {}
+        if len(self._gps_df) and {"lat", "lon"} <= set(self._gps_df.columns):
+            last_fix = self._gps_df.sort_values("timestamp").groupby("bus_id").tail(1)
+            last_positions = {
+                row.bus_id: {
+                    "lat": float(row.lat),
+                    "lon": float(row.lon),
+                    "seen_at": row.timestamp.to_pydatetime(),
+                }
+                for row in last_fix.itertuples()
+            }
+
         return DetectionReport(
-            generated_at  = datetime.now(),
-            shift_date    = self._shift_start.strftime("%Y-%m-%d"),
-            shift_start   = self._shift_start,
-            shift_end     = self._shift_end,
-            fleet_size    = len(self._bus_ids),
-            healthy_buses = healthy,
-            faults        = faults,
+            generated_at   = datetime.now(),
+            shift_date     = self._shift_start.strftime("%Y-%m-%d"),
+            shift_start    = self._shift_start,
+            shift_end      = self._shift_end,
+            fleet_size     = len(self._bus_ids),
+            healthy_buses  = healthy,
+            faults         = faults,
+            signal_windows = signal_windows,
+            last_positions = last_positions,
+            bus_severity   = bus_severity,
         )
